@@ -164,9 +164,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
 
     def _start_standalone_rollout_init(self) -> None:
         if getattr(self, "_parallel_rollout_init", False):
-            logger.info(
-                "[V1SepAsync] trainer placement groups reserved; starting standalone rollout replicas in parallel"
-            )
+            logger.info("[V1SepAsync] accelerator pools reserved; starting standalone rollout replicas in parallel")
             self._standalone_launch = LLMServerManager.launch(config=self._standalone_rollout_config(), start_rank=0)
 
     def _setup(self):

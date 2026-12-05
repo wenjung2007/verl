@@ -42,6 +42,7 @@ from verl.experimental.teacher_loop import MultiTeacherModelManager
 from verl.protocol import DataProto, DataProtoFuture
 from verl.single_controller.ray import (
     RayClassWithInitArgs,
+    RayResourcePool,
     RayWorkerGroup,
     ResourcePoolManager,
     create_colocated_worker_cls,
@@ -324,6 +325,12 @@ class PPOTrainer(ABC):
         wg_kwargs["device_name"] = self.config.trainer.device
         logger.info(f"worker group kwargs: {wg_kwargs}")
 
+        # Reserve every accelerator pool this trainer uses (worker groups, reward model, teachers) before anything
+        # starts on them, then let subclasses start standalone rollout replicas, which can now only take the remaining
+        # devices, in parallel with the worker and model initialization below.
+        self._reserve_resource_pools()
+        self._start_standalone_rollout_init()
+
         for resource_pool, class_dict in self.resource_pool_to_cls.items():
             if not class_dict:
                 continue
@@ -336,10 +343,6 @@ class PPOTrainer(ABC):
             spawn_wg = wg_dict.spawn(prefix_set=class_dict.keys())
             all_wg.update(spawn_wg)
             logger.info(f"create worker group {spawn_wg.keys()}")
-
-        # The trainer's placement groups are reserved now, so standalone rollout replicas can no longer take the
-        # trainer's accelerators: let subclasses start them in parallel with the slow model initialization below.
-        self._start_standalone_rollout_init()
 
         # 5. initialize critic model engine
         if self.use_critic:
@@ -420,8 +423,30 @@ class PPOTrainer(ABC):
         logger.info("all initialize finished, ready to fit")
 
     def _start_standalone_rollout_init(self) -> None:  # noqa: B027 - optional hook, intentionally a no-op by default
-        """Start standalone rollout replica init in the background, after the trainer's placement groups are
-        reserved and before model init. No-op unless a subclass has standalone rollout replicas."""
+        """Start standalone rollout replica init in the background, after the placement groups of every accelerator
+        pool are reserved (see ``_reserve_resource_pools``) and before the workers and models are initialized. No-op
+        unless a subclass has standalone rollout replicas."""
+
+    def _resource_pools_in_use(self) -> list[RayResourcePool]:
+        """The resource pools whose placement groups ``_setup()`` reserves, in the resource pool manager's order: the
+        pools of the worker groups and, when enabled, the reward model's and the teachers' pools."""
+        in_use = {pool for pool, class_dict in self.resource_pool_to_cls.items() if class_dict}
+        if self.config.reward.reward_model.enable:
+            in_use.add(self.resource_pool_manager.get_resource_pool(Role.RewardModel))
+        if self.use_teacher_policy:
+            in_use.add(self.resource_pool_manager.get_resource_pool(Role.TeacherModel))
+        return [pool for pool in self.resource_pool_manager.resource_pool_dict.values() if pool in in_use]
+
+    def _reserve_resource_pools(self) -> None:
+        """Reserve the placement groups of every resource pool ``_setup()`` uses, before any worker or model starts.
+
+        ``get_placement_groups()`` blocks until the groups are created and caches them on the pool, so the worker
+        groups, the reward model and the teachers later run on exactly these groups (with the same default
+        ``STRICT_PACK`` strategy). Reserving loads no model, so it adds little time; it lets
+        ``_start_standalone_rollout_init`` start rollout replicas that cannot take any of these devices.
+        """
+        for pool in self._resource_pools_in_use():
+            pool.get_placement_groups(device_name=self.config.trainer.device)
 
     def get_llm_client(self) -> LLMServerClient:
         """Get the LLM server client for rollout generation."""
